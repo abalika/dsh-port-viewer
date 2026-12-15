@@ -297,6 +297,19 @@ function validateSnapshot(view) {
   }
   return problems;
 }
+
+/**
+ * Build the confirmation token the host requires before it will end a process.
+ * The host re-scans and compares all three parts; it never trusts a port/PID pair alone.
+ */
+function killTargetFor(entry, ports) {
+  return {
+    port: entry.port,
+    pid: entry.pid,
+    startedAt: entry.startedAt,
+    ports: ports.filter((port) => port.pid === entry.pid).map((port) => port.port).sort((left, right) => left - right),
+  };
+}
 //#endregion
 
 //#region CDP（无头 Edge 驱动）
@@ -793,7 +806,7 @@ async function main() {
           const guard = await session.request('/api/port-viewer/kill', {
             method: 'POST',
             headers: { 'content-type': 'application/json', origin: session.origin },
-            body: JSON.stringify({ targets: [{ port: selfPort.port, pid: selfPort.pid }] }),
+            body: JSON.stringify({ targets: [killTargetFor(selfPort, ports)] }),
           });
           const guardBody = await guard.text();
           let guardJson;
@@ -835,19 +848,30 @@ async function main() {
           run.check('sacrificial listener is attributed to the fixture project (cwd inference)',
             attributedToFixture, `project=${JSON.stringify(project)} expected root=${fixtureDir}`);
           run.check('sacrificial listener is killable', sacrificeEntry.killable === true, `killable=${String(sacrificeEntry.killable)} protected=${String(sacrificeEntry.flags?.protected)}`);
+          const fresh = await session.getJson('/api/port-viewer/snapshot?fresh=1');
+          const currentPorts = isObject(fresh.json) && Array.isArray(fresh.json.ports) ? fresh.json.ports : [];
+          const currentEntry = currentPorts.find((port) => port.port === SACRIFICE_PORT && port.pid === sacrifice.child.pid);
+          const killTarget = currentEntry ? killTargetFor(currentEntry, currentPorts) : null;
+          run.check('sacrificial listener has a start time and complete listener list for confirmation',
+            Boolean(killTarget?.startedAt) && Array.isArray(killTarget?.ports) && killTarget.ports.includes(SACRIFICE_PORT),
+            killTarget ? `startedAt=${String(killTarget.startedAt)} ports=${JSON.stringify(killTarget.ports)}` : 'listener disappeared before confirmation');
 
-          const killResponse = await session.request('/api/port-viewer/kill', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json', origin: session.origin },
-            body: JSON.stringify({ targets: [{ port: SACRIFICE_PORT, pid: sacrifice.child.pid }] }),
-          });
-          const killBody = await killResponse.text();
+          let killResponse = null;
+          let killBody = 'listener disappeared before confirmation';
+          if (killTarget) {
+            killResponse = await session.request('/api/port-viewer/kill', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', origin: session.origin },
+              body: JSON.stringify({ targets: [killTarget] }),
+            });
+            killBody = await killResponse.text();
+          }
           let killJson;
           try { killJson = JSON.parse(killBody); } catch { killJson = undefined; }
           const killOk = isObject(killJson) && killJson.ok === true && Array.isArray(killJson.results)
             && killJson.results.some((row) => row.port === SACRIFICE_PORT && row.pid === sacrifice.child.pid && row.ok === true);
           run.check('POST /api/port-viewer/kill reports the sacrifice as killed', killOk,
-            `status=${killResponse.status} body=${snippet(killBody, 400)}`);
+            `status=${killResponse ? killResponse.status : 'not-sent'} body=${snippet(killBody, 400)}`);
 
           const exited = await Promise.race([sacrifice.exited, new Promise((done) => setTimeout(() => done(null), 10000))]);
           run.check('sacrificial listener process actually exited', exited !== null,

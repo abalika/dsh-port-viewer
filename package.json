@@ -1,6 +1,6 @@
 {
   "name": "dsh-port-viewer",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Adds a port dashboard to the dsh Web UI: every TCP listener grouped by the project it belongs to, with a guarded kill button.",
   "type": "module",

@@ -94,11 +94,14 @@ dsh 自身进程额外覆盖成 `DeepSeek Harness（本界面）`（key/root 不
    `/api/*`、`/plugins/*` 才 `forwardWebRequest` 给宿主 —— `renderIndex`/`tapIndex` 对该文档
    永远不执行，令牌到不了页面，强制鉴权 = 面板 100% 401（实测踩过，见 v0.1 的两次修复）。
 1. 前端拿到的 `killable` 只是界面提示；
-2. `POST /kill` 用**绕过缓存的新快照**重新核对「这个端口此刻是否仍属于这个 PID」，
-   不匹配则拒绝（`stale`）—— 防 PID 复用；`fresh` 采集失败时直接拒绝，**绝不回退旧缓存**；
+2. `POST /kill` 用**独立且绕过缓存的新快照**重新核对端口、PID、进程启动时间和该 PID 的完整
+   监听端口集合。端口已空了/换了 PID 返回 `stale`；同一 PID 已重启（启动时间不同）或监听集合
+   变化返回 `changed`。验证不复用点击前已开始的缓存/单飞扫描；采集失败直接拒绝，**绝不回退旧缓存**；
 3. 拒绝清单：`pid <= 4`、已知系统进程名、`%SystemRoot%` 下的可执行文件、dsh 宿主进程树、
    **正在承载当前界面的端口**、以及读不到身份的 `opaque` 进程（这条不受 `protectSystem` 影响：
-   `taskkill` 对它本来就是 AccessDenied）；
+   `taskkill` 对它本来就是 AccessDenied）。WorkBuddy 网关（进程名以 `wb2a-server` 开头，
+   如 `wb2a-server-patched.exe`）也始终只读；与受保护端口共用 PID 的其它监听端口标记
+   `protected-sibling`，无法核实有效 `startedAt` 的条目标记 `unknown-start`，均不提供关闭操作；
 4. 破坏性请求要求 `application/json` + 同源校验，跨源 fetch 与表单都被拒；
 5. 命令行里的 `sk-…`/`ghp_…`/JWT、`*_PASSWORD=`/`*_TOKEN=`、`--token`/`--pass`/`-p`、
    `Bearer …`、URL 内嵌凭据都会被抹掉再发给浏览器；
@@ -106,7 +109,8 @@ dsh 自身进程额外覆盖成 `DeepSeek Harness（本界面）`（key/root 不
 7. 路径推断一律拒绝 UNC（否则等于替别的进程发起 SMB 认证），`snapshot.ps1` 只在 x64 下读 PEB。
 
 `protectedReason` 的稳定词表：`system-pid` / `system-process` / `system-directory` /
-`dsh-self` / `dsh-ui-port` / `opaque-process`。
+`dsh-self` / `dsh-ui-port` / `opaque-process` / `workbuddy-gateway` / `unknown-start` /
+`protected-sibling`。
 
 ## 5. 快照视图（HTTP 契约）
 
@@ -143,9 +147,14 @@ dsh 自身进程额外覆盖成 `DeepSeek Harness（本界面）`（key/root 不
 `orphan` = 父进程已不存在（或父 PID 被更晚启动的进程复用），这是「agent 跑完忘了关」的
 典型特征；系统进程永不标 orphan。
 
-`POST /api/port-viewer/kill` 请求体 `{"targets":[{"port":5173,"pid":1234}]}`，
+`POST /api/port-viewer/kill` 请求体
+`{"targets":[{"port":5173,"pid":1234,"startedAt":"<快照中的 ISO 时间>","ports":[5173,24678]}]}`。
+`ports` 是该 PID 在确认时全部监听端口按数字升序排列的列表（即使部分端口被当前筛选隐藏）。
+同一 PID 出现在多个目标时只执行一次 `taskkill`。缺少证据或证据与最新快照不一致不会执行关闭。
 响应 `{ ok, killed, results:[{port,pid,ok}], failed:[{port,pid,error,message,reason?,currentPid?}] }`，
-`error` ∈ `protected` / `stale` / `taskkill-failed` / `already-exited` / `spawn-failed`。
+其中 `results` 对每个成功目标各返回一条，`killed` 是按 PID 去重后实际结束的进程数。
+`error` ∈ `protected` / `stale` / `changed` / `taskkill-failed` / `already-exited` / `spawn-failed` /
+`still-alive` / `taskkill-timeout`。
 
 ## 6. 浏览器半边（`lib/client.js`）
 
@@ -157,8 +166,11 @@ dsh 自身进程额外覆盖成 `DeepSeek Harness（本界面）`（key/root 不
   `test/client-scope.test.mjs` 用 `node:vm` 空沙箱把「不留全局符号」这件事锁死。
 - 胶囊位置**动态避让**：量出右下角已有常驻组件的盒子，排在它上方；量不到退回 60px。
 - 视觉只用 dsh 的 `--dsw-*` 设计变量，明暗主题自动跟随；动态文本一律 `textContent`。
-- 首次展开才拉数据；关闭后的快照会标「可能已过期」；所有定时器 / 监听器 / 在飞请求都挂在
-  `ctx.effect` 的 disposer 上，HMR 反复挂载不会叠加。
+- 首次展开才拉数据；刷新失败保留上一份数据并标记「可能已过期」，同时暂停行/分组关闭按钮。
+  支持全部/开发服务/遗留/新增筛选并叠加搜索；新增以本次展开后的首份成功快照为基准，
+  按端口、PID、启动时间识别新增及重启实例。确认关闭时显示同一 PID 的全部监听端口。
+- 页面隐藏时暂停自动刷新，返回可见时恢复；收到 `dsh-mode-switch:leave-harness` 收起抽屉。
+  所有定时器 / 监听器 / 在飞请求都挂在 `ctx.effect` 的 disposer 上，HMR 反复挂载不会叠加。
 
 ## 7. 本地验证
 

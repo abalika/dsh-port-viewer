@@ -416,7 +416,7 @@ test('POST /kill 能关掉可关闭的端口', async () => {
       method: 'POST',
       url: KILL_ROUTE,
       headers: { 'content-type': 'application/json', origin: 'http://127.0.0.1:54506', 'sec-fetch-site': 'same-origin' },
-      body: JSON.stringify({ targets: [{ port: 5173, pid: 100 }] }),
+      body: JSON.stringify({ targets: [{ port: 5173, pid: 100, startedAt: sampleView().ports[0].startedAt, ports: [5173] }] }),
     }),
     res,
   );
@@ -468,7 +468,7 @@ test('POST /kill 记录 taskkill 失败原因且不影响其它目标', async ()
   const view = sampleView();
   view.ports.push({
     port: 3000,
-    pid: 300,
+    pid: 300, startedAt: sampleView().ports[0].startedAt,
     processName: 'python.exe',
     exePath: 'C:\\Python311\\python.exe',
     commandLine: 'python -m uvicorn app:app',
@@ -488,7 +488,7 @@ test('POST /kill 记录 taskkill 失败原因且不影响其它目标', async ()
     fakeReq({
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ targets: [{ port: 5173, pid: 100 }, { port: 3000, pid: 300 }] }),
+      body: JSON.stringify({ targets: [{ port: 5173, pid: 100, startedAt: sampleView().ports[0].startedAt, ports: [5173] }, { port: 3000, pid: 300, startedAt: sampleView().ports[0].startedAt, ports: [3000] }] }),
     }),
     res,
   );
@@ -621,10 +621,58 @@ test('handler 层：会话被拒时 handler 不再写 JSON，也不会走到 tas
   await handlers.kill(fakeReq({
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ targets: [{ port: 5173, pid: 100 }] }),
+    body: JSON.stringify({ targets: [{ port: 5173, pid: 100, startedAt: sampleView().ports[0].startedAt, ports: [5173] }] }),
   }), killRes);
   assert.equal(killRes.status, 401);
   assert.deepEqual(kills, [], '会话被拒时绝不能走到 taskkill');
 });
 
 //#endregion
+
+test('same PID: reject stale start time, hidden listeners and old requests; dispatch only once',async()=>{
+  const view=sampleView(), base=view.ports[0];
+  view.ports.push({...base,port:5174,flags:{}});
+  const {handlers,kills}=buildHarness({view});
+  const send=async targets=>{
+    const res=fakeRes();
+    await handlers.kill(fakeReq({method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({targets})}),res);
+    return res.json();
+  };
+  const target={port:5173,pid:100,startedAt:base.startedAt,ports:[5173,5174]};
+  for(const change of [{startedAt:undefined},{startedAt:'2026-11-01T00:00:00Z'},{ports:[5173]}]){
+    assert.equal((await send([{...target,...change}])).failed[0].error,'changed');
+  }
+  assert.deepEqual(kills,[]);
+  const deduped=await send([target,{...target,port:5174}]);
+  assert.deepEqual(kills,[100]);
+  assert.equal(deduped.killed,1,'两个端口属于同一个进程，实际只结束一个进程');
+  assert.equal(deduped.results.length,2,'每个成功目标仍各自返回一条结果');
+  assert.ok(deduped.results.every(row=>row.ok===true));
+});
+test('gateway, missing timestamps and protected siblings stay locked',()=>{
+  const view=sampleView(), base=view.ports[0];
+  view.ports.push({...base,port:54506,flags:{}},{...base,pid:444,port:7863,processName:'wb2a-server-patched.exe',flags:{}},{...base,pid:555,startedAt:null,flags:{}});
+  const names=['wb2a-server.exe','wb2a-server_patched.exe','wb2a-server-foo','wb2a-server2.exe','WB2A-SERVER.EXE'];
+  names.forEach((processName,index)=>view.ports.push({...base,pid:600+index,port:7900+index,processName,flags:{}}));
+  applySafety(view,selfContext(fakeCtx()));
+  assert.ok(view.ports.every(entry=>!entry.killable));
+  assert.equal(base.protectedReason,'protected-sibling');
+  for(const name of names){
+    assert.equal(view.ports.find(entry=>entry.processName===name).protectedReason,'workbuddy-gateway',name);
+  }
+  const gateway=view.ports.find(entry=>entry.pid===444);
+  assert.equal(gateway.protectedReason,'workbuddy-gateway');
+  assert.equal(view.ports.find(entry=>entry.pid===555).protectedReason,'unknown-start');
+});
+test('verify cannot consume an in-flight UI snapshot',async()=>{
+  let n=0, resolve;
+  const provider=createSnapshotProvider(normalizeOptions(),async()=>{
+    const round=++n;
+    if(round===1) await new Promise(r=>{resolve=r});
+    return {ok:true,view:{round}};
+  });
+  const first=provider.get();
+  assert.equal((await provider.get('verify')).round,2);
+  provider.invalidate(); resolve();await first;
+  assert.equal((await provider.get()).round,3);
+});

@@ -6,8 +6,10 @@
 
 - `GET /api/port-viewer/snapshot`：返回本机 TCP 监听端口列表，每条含进程名、PID、命令行、
   工作目录，以及推断出的「所属项目」。
-- `POST /api/port-viewer/kill`：接受 `{"targets":[{"port":5173,"pid":1234}]}`，用
-  `taskkill /PID <pid> /T /F` 结束进程树。
+- `POST /api/port-viewer/kill`：接受
+  `{"targets":[{"port":5173,"pid":1234,"startedAt":"<快照中的启动时间>","ports":[5173,24678]}]}`，
+  用 `taskkill /PID <pid> /T /F` 结束进程树。每个目标必须带齐该进程的**全部**监听端口；
+  只带 `port` 和 `pid` 的旧请求会被拒绝。
 
 两条路由都注册在 dsh 自己的 webServer 上，**只监听 dsh 绑定的本地地址**（默认 `127.0.0.1`）。
 
@@ -20,12 +22,13 @@
 | 误杀系统进程 | `pid <= 4`、已知系统进程名、`%SystemRoot%` 下的可执行文件一律拒绝 |
 | 误杀 dsh 自身 | 宿主进程树（Electron 主进程 / renderer / GPU / subprocess）与**正在承载当前界面的端口**一律拒绝；宿主是 node 时不会按 exe 名误伤用户自己的 node 进程 |
 | 身份不可知的进程 | 读不到 exe / 命令行的进程（典型是 SYSTEM 账户拉起的服务）标记为 `opaque`，拒绝关闭——`taskkill` 对它本来就是 AccessDenied |
-| PID 复用 / TOCTOU | kill 之前用**绕过缓存的新快照**复核「这个端口此刻是否仍属于这个 PID」，不匹配返回 `stale`；`fresh` 采集失败时直接拒绝，绝不回退到旧缓存 |
+| PID 复用 / TOCTOU | kill 之前用独立于 UI 请求、**绕过缓存的新快照**复核端口、PID、进程启动时间及该进程的全部监听端口。归属不符返回 `stale`，启动时间或监听集合已变化返回 `changed`；每次验证都发起独立采集，不复用点击前已开始的缓存/单飞扫描，不复用旧快照 |
+| 受保护进程的连带操作 | WorkBuddy 网关（进程名以 `wb2a-server` 开头，如 `wb2a-server-patched.exe`，大小写不敏感）始终只读；与受保护端口共用 PID 的其它监听端口同样只读；无法核实启动时间的进程只读。关闭确认按进程去重并列出该 PID 的全部监听端口，子进程范围仍可能更大 |
 | 结果可信 | taskkill 之后用「进程还在不在」判定成败，而不是相信退出码（128 既可能是「没有这个进程」，也可能是「拒绝访问」）；taskkill 自身有 5 秒超时 |
 | 信息泄露 | 快照里的命令行会抹掉 `sk-…`/`sk_live_…`/`ghp_…`/`AKIA…`/JWT、`*_PASSWORD=`/`*_TOKEN=` 等环境变量、`--token`/`--pass`/`-p`、`Bearer …`、URL 内嵌凭据（`scheme://user:pass@`）；响应带 `cache-control: no-store` |
 | 网络路径 | 一律不接受 UNC 路径（`\\host\share`、`\\?\`、`\\.\`）：这些来自别的进程的命令行，去枚举它等于替对方发起 SMB 认证，且会阻塞宿主 |
 | 输出注入 | 浏览器半边所有动态文本走 `textContent`，不拼 HTML；服务端响应统一 `application/json` + `nosniff` |
-| 资源耗尽 | 快照有 TTL 缓存 + 单飞（并发合并）、采集有超时并在超时后回收 PowerShell 进程树，且带二次截止（防止一次不收盘的子进程把所有后续请求挂死）；kill 单次最多 128 个目标、请求体上限 64 KiB |
+| 资源耗尽 | 快照有 TTL 缓存 + 单飞（并发合并；kill 后的 `invalidate` 用代次隔离旧的在飞结果）、采集有超时并在超时后回收 PowerShell 进程树，且带二次截止（防止一次不收盘的子进程把所有后续请求挂死）；kill 单次最多 128 个目标、请求体上限 64 KiB |
 | PATH 劫持 | `powershell.exe` / `taskkill.exe` / `netstat.exe` 优先用 `%SystemRoot%\System32` 下的绝对路径 |
 
 ## 明确**不**在防护范围内的事
@@ -41,8 +44,8 @@
 - **会读其它进程内存**：为了拿工作目录会 `OpenProcess` + `ReadProcessMemory` 读 PEB 的
   `CurrentDirectory`（x64 布局；32 位下直接跳过）。这是 EDR 眼里的敏感行为，属于功能必需，
   不在「防护」范畴。
-- 不要把 dsh 的监听地址暴露到局域网/公网（dsh 本身也只绑回环）：令牌是明文放在页面里的，
-  一旦有人能读到页面就同时拿到令牌。
+- 不要把 dsh 的监听地址暴露到局域网/公网（dsh 本身也只绑回环）：鉴权复用宿主的会话
+  cookie，一旦别人拿到有效会话，就同时拥有这两条插件路由的权限。
 
 ## 报告漏洞
 
